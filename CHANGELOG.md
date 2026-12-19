@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-19
+### Added
+- The factory presets are now exposed to the host as programs: DAWs and bridges (e.g. 32to64) can list and select them, and the chosen preset is remembered by the host. Nothing changes inside the plugin's own preset browser.
+
 ## [1.0.0] - 2026-11-22
 ### Added
 - First version of Apex by DSK: a one-button generator of trailer effects and cinematic sound design, 100 % synthesised (no samples).

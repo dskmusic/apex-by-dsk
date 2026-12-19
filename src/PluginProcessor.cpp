@@ -1,4 +1,7 @@
 #include "PluginProcessor.h"
+#if __has_include(<BinaryData.h>)
+ #include <BinaryData.h>
+#endif
 #include "PluginEditor.h"
 #if __has_include(<BinaryData.h>)
  #include <BinaryData.h>
@@ -158,7 +161,7 @@ ApexProcessor::ApexProcessor()
     fx = std::make_unique<FxRenderer>(*this);
 }
 
-ApexProcessor::~ApexProcessor() { removeListener (&stampListener); fx.reset(); }
+ApexProcessor::~ApexProcessor() { progApply.cancelPendingUpdate(); removeListener (&stampListener); fx.reset(); }
 
 std::vector<float> ApexProcessor::paramVector() const
 {
@@ -359,6 +362,7 @@ void ApexProcessor::getStateInformation (juce::MemoryBlock& mb)
 
 void ApexProcessor::setStateInformation (const void* data, int size)
 {
+    pendingProgram.store (-1); progApply.cancelPendingUpdate(); // a late program change from the host must not overwrite the restored state
     // the Standalone opens with a fresh random effect each time instead of the last session
     if (wrapperType == juce::AudioProcessor::wrapperType_Standalone) return;
     gx::Preset p;
@@ -373,4 +377,77 @@ void ApexProcessor::setStateInformation (const void* data, int size)
         p.applyTo (*this);
         presetGeneration.fetch_add (1);
     }
+}
+
+
+// ---------------------------------------------------------------- factory presets as host programs
+namespace
+{
+struct FactoryProgs { std::vector<juce::var> data; juce::StringArray names, uuids; };
+
+// Parses only the embedded factory bank (no user-folder scan, nothing written to disk): the host may ask for the
+// program list while scanning the plugin or with the editor closed. One copy per process, bank order = program order.
+const FactoryProgs& factoryProgs()
+{
+    static const FactoryProgs fp = []
+    {
+        FactoryProgs f;
+       #if __has_include(<BinaryData.h>)
+        int size = 0;
+        if (auto* d = BinaryData::getNamedResource ("factory_apexbank", size))
+        {
+            juce::var v;
+            if (juce::JSON::parse (juce::String::fromUTF8 (d, size), v).wasOk())
+                if (auto* arr = v.getProperty ("presets", {}).getArray())
+                    for (auto& p : *arr)
+                    {
+                        const auto m = p.getProperty ("meta", {});
+                        f.data.push_back (p);
+                        f.names.add (m.getProperty ("name", {}).toString());
+                        f.uuids.add (m.getProperty ("uuid", {}).toString());
+                    }
+        }
+       #endif
+        return f;
+    }();
+    return fp;
+}
+}
+
+int ApexProcessor::getNumPrograms() { return juce::jmax (1, factoryProgs().names.size()); }
+
+const juce::String ApexProcessor::getProgramName (int i)
+{
+    const auto& f = factoryProgs();
+    return juce::isPositiveAndBelow (i, f.names.size()) ? f.names[i] : juce::String();
+}
+
+void ApexProcessor::syncProgramFromMeta()
+{
+    const int i = factoryProgs().uuids.indexOf (currentMeta.uuid);
+    if (i >= 0) programIndex.store (i);
+}
+
+void ApexProcessor::setCurrentProgram (int i)
+{
+    if (! juce::isPositiveAndBelow (i, (int) factoryProgs().data.size())) return;
+    const bool onMessageThread = juce::MessageManager::getInstance()->isThisTheMessageThread();
+    if (! onMessageThread && i == programIndex.load()) return; // some hosts repeat the call every block
+    programIndex.store (i);
+    pendingProgram.store (i);
+    if (onMessageThread) applyPendingProgram();
+    else progApply.triggerAsyncUpdate(); // applying a preset allocates: never on the audio thread
+}
+
+void ApexProcessor::applyPendingProgram()
+{
+    const int i = pendingProgram.exchange (-1);
+    const auto& f = factoryProgs();
+    if (! juce::isPositiveAndBelow (i, (int) f.data.size())) return;
+    auto p = gx::Preset::fromVar (f.data[(size_t) i]);
+    p.meta.factory = true;
+    p.applyTo (*this);
+    programIndex.store (i);
+    presetGeneration.fetch_add (1);
+    updateHostDisplay (ChangeDetails().withProgramChanged (true));
 }
